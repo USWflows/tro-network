@@ -1,44 +1,186 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>TR0_NETWORK // PHASE_V</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="strict-origin-when-cross-origin">
+    <title>TR0 NETWORK // PHASE VI</title>
     <link rel="stylesheet" href="style.css">
 </head>
+
 <body>
 
-    <canvas id="kineticCanvas"></canvas>
-    
-    <div id="reticle-wrap">
-        <div id="inner-dot"></div>
-        <div class="ring" id="ring-1" style="width: 20px; height: 20px;"></div>
-        <div class="ring" id="ring-2" style="width: 40px; height: 40px; border-style: dashed; opacity: 0.5;"></div>
-    </div>
+    <canvas id="kineticCanvas" aria-hidden="true"></canvas>
 
-    <div id="deck">
-        <header class="channel-strip" id="tabGrid"></header>
+    <div class="shell">
 
-        <main class="core-input-wrap">
-            <div class="status-tag">ACTIVE_CONNECTION // TR0 NETWORK</div>
-            <div class="input-box">
-                <input type="text" id="cmd" placeholder="ENTER_QUERY" autocomplete="off">
+        <header class="top">
+            <button id="brand" class="brand" title="Home">
+                <span class="logo">TR<span>0</span></span>
+                <span>
+                    NETWORK
+                    <small>PHASE VI / WEB PORTAL</small>
+                </span>
+            </button>
+
+            <div class="topright">
+                <span class="live">
+                    <i></i> PORTAL ONLINE
+                </span>
+                <time id="clock"></time>
             </div>
+        </header>
+
+        <div class="tabs" id="tabs" aria-label="Browser tabs"></div>
+
+        <nav class="toolbar" aria-label="Navigation">
+
+            <button id="back" title="Previous portal address">←</button>
+            <button id="forward" title="Next portal address">→</button>
+            <button id="reload" title="Reload">↻</button>
+            <button id="home" title="Home">⌂</button>
+
+            <form id="addressForm" class="address">
+                <span>◎</span>
+                <input
+                    id="address"
+                    placeholder="Enter website URL or search terms"
+                    aria-label="Website address or search"
+                    autocomplete="off"
+                    spellcheck="false"
+                >
+                <button type="submit">GO</button>
+            </form>
+
+            <button id="bookmark" title="Bookmark">☆</button>
+
+            <button id="external" title="Open original website">
+                ↗ <span class="desktop">Open original</span>
+            </button>
+
+            <button id="fullscreen" title="Fullscreen">⛶</button>
+
+        </nav>
+
+        <main id="workspace">
+
+            <section id="homePage" class="home">
+
+                <div class="hero">
+
+                    <div class="eyebrow">
+                        <i></i> CONNECTION INTERFACE // 06
+                    </div>
+
+                    <h1>
+                        TR<span>0</span> NETWORK<span class="period">.</span>
+                    </h1>
+
+                    <p>Your web. One interface.</p>
+
+                    <form id="homeForm" class="searchbox">
+                        <span>⌕</span>
+
+                        <input
+                            id="homeInput"
+                            placeholder="Enter a URL or search the web"
+                            aria-label="Enter website or search"
+                            autocomplete="off"
+                            spellcheck="false"
+                        >
+
+                        <button type="submit">
+                            CONNECT <span>↗</span>
+                        </button>
+                    </form>
+
+                    <div class="hint">
+                        Enter a full URL to open a website, or keywords to search.
+                    </div>
+
+                    <div class="quick" id="quick"></div>
+
+                </div>
+
+                <div class="saved">
+
+                    <div class="sectionhead">
+                        <h2>BOOKMARKS</h2>
+                        <button id="clearBookmarks">Clear</button>
+                    </div>
+
+                    <div id="bookmarks" class="savedgrid"></div>
+
+                </div>
+
+                <footer>
+                    TR0 NETWORK
+                    <span>DIRECT EMBEDDING / NO PROXY</span>
+                </footer>
+
+            </section>
+
+            <section id="searchPage" class="searchpage" hidden>
+
+                <div class="eyebrow">SEARCH INTERFACE</div>
+
+                <h1 id="searchTitle"></h1>
+
+                <p>
+                    Choose a search provider, or browse Wikipedia results below.
+                </p>
+
+                <div id="providers" class="providers"></div>
+                <div id="results" aria-live="polite"></div>
+
+            </section>
+
+            <section id="viewer" class="viewer" hidden>
+
+                <div class="viewerbar">
+
+                    <div class="viewlabel">
+                        <i></i>
+                        <span id="viewHost"></span>
+                        <span id="viewStatus" role="status"></span>
+                    </div>
+
+                    <div>
+                        <button id="help" aria-expanded="false">
+                            Embedding help
+                        </button>
+                        <button id="retry">Retry</button>
+                    </div>
+
+                </div>
+
+                <div id="helpPanel" class="help" hidden>
+                    Some websites block embedding or require features
+                    unavailable in frames. If a website refuses to connect,
+                    use <strong>Open original</strong>.
+                    The address bar tracks portal requests, not links
+                    clicked inside cross-origin frames.
+                </div>
+
+                <div id="frames" class="frames"></div>
+
+                <div class="footnote">
+                    Blank or refused to connect?
+                    <button id="fallback">
+                        Open the original website ↗
+                    </button>
+                </div>
+
+            </section>
+
         </main>
 
-        <footer>
-            <div class="telemetry-unit">
-                <div id="clock">00:00:00</div>
-                <div class="loc-tag">GEORGIA_EST // SECURE</div>
-            </div>
-        </footer>
-    </div>
+        <div id="toast" role="status" hidden></div>
 
-    <div id="portal-mask">
-        <div class="exit-link" onclick="closePortal()">TERMINATE_SESSION</div>
-        <div id="web-render" style="height: 100%;"></div>
     </div>
 
     <script src="script.js"></script>
+
 </body>
 </html>
