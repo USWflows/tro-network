@@ -1,39 +1,522 @@
 
 "use strict";
 
+(() => {
+
+// =====================================================
+// TR0 NETWORK 8.1
+// UNIFIED EMBEDDED BROWSING ENGINE
+// =====================================================
+
+const CONFIG = Object.freeze({
+
+    name: "TR0 NETWORK",
+    version: "8.1.0",
+
+    embeddedOnly: true,
+    offlineEnabled: true,
+
+    maxTabs: 12,
+    maxHistory: 80,
+    maxBookmarks: 100,
+
+    timeout: 12000,
+
+    cacheLifetime: 86400000,
+    maxCacheEntries: 20,
+    maxCacheSize: 150000,
+
+    maxSocketMessages: 50,
+    maxReconnectDelay: 30000,
+
+    // Optional authorized WebSocket backend.
+    websocketURL: "",
+
+    wikipediaAPI:
+        "https://en.wikipedia.org/w/api.php"
+
+});
+
+// =====================================================
+// 01. SERVICE WORKER / OFFLINE GATEWAY
+// =====================================================
+
+if (
+    typeof ServiceWorkerGlobalScope !== "undefined" &&
+    self instanceof ServiceWorkerGlobalScope
+) {
+
+    const scope = self.registration.scope;
+
+    const prefix =
+        "tr0-" + new URL(scope).pathname + "-";
+
+    const cacheName = prefix + CONFIG.version;
+
+    const files = [
+        "./",
+        "./index.html",
+        "./style.css",
+        "./script.js"
+    ].map(file => new URL(file, scope).href);
+
+    const allowed = new Set(files);
+
+    self.addEventListener("install", event => {
+
+        event.waitUntil(
+            caches.open(cacheName)
+                .then(cache => cache.addAll(files))
+                .then(() => self.skipWaiting())
+        );
+
+    });
+
+    self.addEventListener("activate", event => {
+
+        event.waitUntil(
+
+            caches.keys().then(keys =>
+
+                Promise.all(
+
+                    keys.filter(key =>
+                        key.startsWith(prefix) &&
+                        key !== cacheName
+                    ).map(key => caches.delete(key))
+
+                )
+
+            ).then(() => self.clients.claim())
+
+        );
+
+    });
+
+    self.addEventListener("fetch", event => {
+
+        const request = event.request;
+
+        if (request.method !== "GET") return;
+
+        if (!allowed.has(request.url)) return;
+
+        event.respondWith((async () => {
+
+            const cache = await caches.open(cacheName);
+
+            try {
+
+                const response = await fetch(request);
+
+                if (response.ok) {
+
+                    await cache.put(
+                        request,
+                        response.clone()
+                    );
+
+                    return response;
+
+                }
+
+            } catch {}
+
+            const stored = await cache.match(request);
+
+            if (stored) return stored;
+
+            if (request.mode === "navigate") {
+
+                const index = await cache.match(
+                    new URL("./index.html", scope).href
+                );
+
+                if (index) return index;
+
+            }
+
+            return new Response(
+                "TR0 Network: Resource unavailable offline.",
+                { status: 503 }
+            );
+
+        })());
+
+    });
+
+    return;
+}
+
+// =====================================================
+// 02. APPLICATION UTILITIES
+// =====================================================
+
 const $ = id => document.getElementById(id);
 
-const MAX_TABS = 12;
-const MAX_HISTORY = 80;
+const scriptURL = document.currentScript?.src ||
+    new URL("./script.js", location.href).href;
 
-// LOCAL STORAGE ENGINE
+function makeButton(text, callback, label) {
 
-function read(key, fallback) {
-    try {
-        return JSON.parse(localStorage.getItem(key)) ?? fallback;
-    } catch {
-        return fallback;
+    const button = document.createElement("button");
+
+    button.type = "button";
+    button.textContent = text;
+
+    button.addEventListener("click", callback);
+
+    if (label) {
+        button.setAttribute("aria-label", label);
     }
+
+    return button;
 }
 
-function save(key, value) {
+function element(tag, text, className) {
+
+    const node = document.createElement(tag);
+
+    if (text !== undefined) {
+        node.textContent = text;
+    }
+
+    if (className) {
+        node.className = className;
+    }
+
+    return node;
+}
+
+// =====================================================
+// 03. CONNECTION REACTOR
+// =====================================================
+
+class Reactor extends EventTarget {
+
+    emit(type, data = {}) {
+
+        this.dispatchEvent(
+            new CustomEvent(type, {
+                detail: data
+            })
+        );
+
+    }
+
+    on(type, callback) {
+
+        const listener = event =>
+            callback(event.detail);
+
+        this.addEventListener(type, listener);
+
+        return () =>
+            this.removeEventListener(type, listener);
+
+    }
+
+}
+
+const reactor = new Reactor();
+
+window.addEventListener("online", () => {
+
+    reactor.emit("network", {
+        online: true
+    });
+
+});
+
+window.addEventListener("offline", () => {
+
+    reactor.emit("network", {
+        online: false
+    });
+
+});
+
+// =====================================================
+// 04. OFFLINE STORAGE ENGINE
+// =====================================================
+
+const PREFIX = "tr0.v8:";
+
+const storage = {
+
+    set(key, value) {
+
+        try {
+
+            localStorage.setItem(
+                PREFIX + key,
+                JSON.stringify(value)
+            );
+
+            return true;
+
+        } catch {
+
+            return false;
+
+        }
+
+    },
+
+    get(key, fallback = null) {
+
+        try {
+
+            return JSON.parse(
+                localStorage.getItem(PREFIX + key)
+            ) ?? fallback;
+
+        } catch {
+
+            return fallback;
+
+        }
+
+    },
+
+    remove(key) {
+
+        try {
+
+            localStorage.removeItem(PREFIX + key);
+
+        } catch {}
+
+    },
+
+    clear() {
+
+        try {
+
+            for (
+                let i = localStorage.length - 1;
+                i >= 0;
+                i--
+            ) {
+
+                const key = localStorage.key(i);
+
+                if (key?.startsWith(PREFIX)) {
+
+                    localStorage.removeItem(key);
+
+                }
+
+            }
+
+        } catch {}
+
+    }
+
+};
+
+// =====================================================
+// 05. CACHE ENGINE
+// =====================================================
+
+const cache = {
+
+    records() {
+
+        const records = storage.get("cache", []);
+
+        return Array.isArray(records)
+            ? records.filter(r => r && typeof r === "object")
+            : [];
+
+    },
+
+    put(key, value) {
+
+        const record = {
+
+            key,
+            value,
+            time: Date.now()
+
+        };
+
+        if (
+            JSON.stringify(record).length >
+            CONFIG.maxCacheSize
+        ) return false;
+
+        const records = [
+
+            record,
+
+            ...this.records().filter(
+                item => item.key !== key
+            )
+
+        ].slice(0, CONFIG.maxCacheEntries);
+
+        while (records.length) {
+
+            if (storage.set("cache", records)) {
+
+                return true;
+
+            }
+
+            records.pop();
+
+        }
+
+        return false;
+    },
+
+    get(key, allowExpired = false) {
+
+        const item = this.records().find(
+            record => record.key === key
+        );
+
+        if (!item) return null;
+
+        if (
+            !allowExpired &&
+            Date.now() - item.time >
+            CONFIG.cacheLifetime
+        ) {
+
+            return null;
+
+        }
+
+        return item.value;
+
+    },
+
+    clear() {
+
+        storage.remove("cache");
+
+    }
+
+};
+
+// =====================================================
+// 06. HTTP CONNECTION ENGINE
+// =====================================================
+
+async function requestJSON(address) {
+
+    const url = new URL(address);
+
+    if (
+
+        url.protocol !== "https:" ||
+
+        url.hostname !== "en.wikipedia.org" ||
+
+        url.pathname !== "/w/api.php"
+
+    ) {
+
+        throw new Error("Unsupported API endpoint");
+
+    }
+
+    const key = url.href;
+
+    const cached = cache.get(key);
+
+    if (cached !== null) {
+
+        return cached;
+
+    }
+
+    const controller = new AbortController();
+
+    const timer = setTimeout(
+
+        () => controller.abort(),
+
+        CONFIG.timeout
+
+    );
+
     try {
-        localStorage.setItem(key, JSON.stringify(value));
-    } catch {}
+
+        const response = await fetch(url.href, {
+
+            credentials: "omit",
+
+            signal: controller.signal
+
+        });
+
+        if (!response.ok) {
+
+            throw new Error("HTTP " + response.status);
+
+        }
+
+        const data = await response.json();
+
+        if (data.error) {
+
+            throw new Error("API error");
+
+        }
+
+        cache.put(key, data);
+
+        reactor.emit("request", {
+
+            successful: true,
+
+            provider: "Wikipedia"
+
+        });
+
+        return data;
+
+    } catch (error) {
+
+        const stored = cache.get(key, true);
+
+        if (stored !== null) {
+
+            return stored;
+
+        }
+
+        throw error;
+
+    } finally {
+
+        clearTimeout(timer);
+
+    }
+
 }
 
-// URL RECOGNITION ENGINE
+// =====================================================
+// 07. URL RECOGNITION ENGINE
+// =====================================================
 
 function normalize(raw) {
 
     const value = String(raw ?? "").trim();
 
     if (!value) {
+
         return { kind: "home" };
+
     }
 
     if (value.length > 4096) {
+
         throw new Error("Address is too long.");
+
     }
 
     const scheme = /^[a-z][a-z\d+.-]*:/i.test(value);
@@ -43,347 +526,1227 @@ function normalize(raw) {
             .test(value);
 
     if (
+
         scheme &&
+
         !/^https?:\/\//i.test(value) &&
+
         !host
+
     ) {
-        throw new Error(
-            "Only HTTP and HTTPS addresses are supported."
-        );
+
+        throw new Error("Unsupported URL protocol.");
+
     }
 
     if (
+
         /^https?:\/\//i.test(value) ||
+
         host ||
+
         value.startsWith("//")
+
     ) {
 
-        const u = new URL(
+        const url = new URL(
+
             /^https?:\/\//i.test(value)
+
                 ? value
+
                 : value.startsWith("//")
+
                     ? "https:" + value
+
                     : "https://" + value
+
         );
 
         if (
-            !["https:", "http:"].includes(u.protocol) ||
-            !u.hostname ||
-            u.username ||
-            u.password
+
+            !["https:", "http:"].includes(url.protocol) ||
+
+            !url.hostname ||
+
+            url.username ||
+
+            url.password
+
         ) {
-            throw new Error(
-                "Use a valid website address without credentials."
-            );
+
+            throw new Error("Invalid website address.");
+
         }
 
         return {
+
             kind: "web",
-            url: u.href
+
+            url: url.href
+
         };
+
     }
 
     return {
+
         kind: "search",
+
         query: value
+
     };
+
 }
 
-// OFFICIAL EMBEDDING ENGINE
+// =====================================================
+// 08. YOUTUBE EMBEDDING ENGINE
+// =====================================================
 
-function embedURL(address) {
+function youtubeEmbed(address) {
 
-    const u = new URL(address);
-    const host = u.hostname.toLowerCase();
+    const url = new URL(address);
+
+    const host = url.hostname;
 
     let id = "";
 
     if (host === "youtu.be") {
-        id = u.pathname.split("/")[1];
+
+        id = url.pathname.split("/")[1];
+
+    } else if ([
+
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "www.youtube-nocookie.com"
+
+    ].includes(host)) {
+
+        id = url.searchParams.get("v");
+
+        if (
+            /^\/(shorts|embed|live)\//
+                .test(url.pathname)
+        ) {
+
+            id = url.pathname.split("/")[2];
+
+        }
+
+    }
+
+    if (!id || !/^[\w-]{11}$/.test(id)) {
+
+        return null;
+
+    }
+
+    return (
+
+        "https://www.youtube-nocookie.com/embed/" + id
+
+    );
+
+}
+
+// =====================================================
+// 09. TIKTOK EMBEDDING ENGINE
+// =====================================================
+
+function tiktokEmbed(address) {
+
+    const url = new URL(address);
+
+    if (![
+
+        "tiktok.com",
+        "www.tiktok.com"
+
+    ].includes(url.hostname)) {
+
+        return null;
+
+    }
+
+    const match = url.pathname.match(
+
+        /\/(?:video|player\/v1)\/(\d{10,25})/
+
+    );
+
+    if (!match) return null;
+
+    return (
+
+        "https://www.tiktok.com/player/v1/" +
+        match[1]
+
+    );
+
+}
+
+// =====================================================
+// 10. MULTIMEDIA EMBEDDING ENGINE
+// =====================================================
+
+function mediaEmbed(address) {
+
+    const url = new URL(address);
+
+    const host = url.hostname;
+
+    // VIMEO
+
+    if ([
+
+        "vimeo.com",
+        "www.vimeo.com",
+        "player.vimeo.com"
+
+    ].includes(host)) {
+
+        const match = url.pathname.match(
+
+            /^\/(?:video\/)?(\d+)\/?$/
+
+        );
+
+        if (match) {
+
+            const player = new URL(
+
+                "https://player.vimeo.com/video/" +
+                match[1]
+
+            );
+
+            const hash = url.searchParams.get("h");
+
+            if (hash) {
+
+                player.searchParams.set("h", hash);
+
+            }
+
+            return player.href;
+
+        }
+
+    }
+
+    // SPOTIFY
+
+    if (host === "open.spotify.com") {
+
+        const match = url.pathname.match(
+
+            /^\/(?:embed\/)?(track|album|playlist|episode|show|artist)\/([a-zA-Z0-9]+)/
+
+        );
+
+        if (match) {
+
+            return (
+
+                "https://open.spotify.com/embed/" +
+
+                match[1] + "/" + match[2]
+
+            );
+
+        }
+
+    }
+
+    // SOUNDCLOUD
+
+    if ([
+
+        "soundcloud.com",
+        "www.soundcloud.com"
+
+    ].includes(host)) {
+
+        if (
+
+            url.pathname.split("/")
+                .filter(Boolean).length >= 2
+
+        ) {
+
+            const player = new URL(
+
+                "https://w.soundcloud.com/player/"
+
+            );
+
+            player.searchParams.set(
+
+                "url",
+
+                url.href
+
+            );
+
+            player.searchParams.set(
+
+                "auto_play",
+
+                "false"
+
+            );
+
+            return player.href;
+
+        }
+
+    }
+
+    // GOOGLE MAPS SHARED EMBED LINKS
+
+    if (
+
+        host === "www.google.com" &&
+
+        url.pathname === "/maps/embed" &&
+
+        url.searchParams.has("pb")
+
+    ) {
+
+        return url.href;
+
+    }
+
+    // GOOGLE DOCS PUBLISHED DOCUMENTS
+
+    if (
+
+        host === "docs.google.com" &&
+
+        /^\/document\/d\/e\/[\w-]+\/pub\/?$/
+            .test(url.pathname)
+
+    ) {
+
+        url.searchParams.set("embedded", "true");
+
+        return url.href;
+
+    }
+
+    // GOOGLE SLIDES PUBLISHED PRESENTATIONS
+
+    if (
+
+        host === "docs.google.com" &&
+
+        /^\/presentation\/d\/e\/[\w-]+\/embed\/?$/
+            .test(url.pathname)
+
+    ) {
+
+        return url.href;
+
+    }
+
+    // GOOGLE FORMS
+
+    if (
+
+        host === "docs.google.com" &&
+
+        /^\/forms\/d\/e\/[\w-]+\/viewform\/?$/
+            .test(url.pathname)
+
+    ) {
+
+        url.searchParams.set("embedded", "true");
+
+        return url.href;
+
+    }
+
+    return null;
+
+}
+
+// =====================================================
+// 11. EMBED ROUTING ENGINE
+// =====================================================
+
+function resolveEmbed(address) {
+
+    const url = new URL(address);
+
+    if (url.protocol !== "https:") {
+
+        return {
+
+            mode: "unsupported",
+
+            message:
+                "HTTPS is required for this portal."
+
+        };
+
+    }
+
+    const official =
+
+        youtubeEmbed(address) ||
+
+        tiktokEmbed(address) ||
+
+        mediaEmbed(address);
+
+    if (official) {
+
+        return {
+
+            mode: "iframe",
+
+            url: official,
+
+            official: true
+
+        };
+
+    }
+
+    const host = url.hostname.replace(/^www\./, "");
+
+    if (host === "google.com") {
+
+        return {
+
+            mode: "search",
+
+            query: url.searchParams.get("q") || ""
+
+        };
+
     }
 
     if (
-        ["youtube.com", "www.youtube.com", "m.youtube.com"]
-            .includes(host)
+
+        host === "en.wikipedia.org" &&
+
+        url.pathname.startsWith("/wiki/")
+
     ) {
 
-        if (u.pathname === "/watch") {
-            id = u.searchParams.get("v");
-        }
+        let title;
 
-        else if (/^\/(shorts|live|embed)\//.test(u.pathname)) {
-            id = u.pathname.split("/")[2];
-        }
-    }
+        try {
 
-    if (id && /^[A-Za-z0-9_-]{11}$/.test(id)) {
+            title = decodeURIComponent(
+                url.pathname.slice(6)
+            );
+
+        } catch {
+
+            title = url.pathname.slice(6);
+
+        }
 
         return {
-            url: "https://www.youtube-nocookie.com/embed/" + id,
-            official: true
+
+            mode: "reader",
+
+            title
+
         };
+
+    }
+
+    const restricted = new Set([
+
+        "tiktok.com",
+        "youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+        "instagram.com",
+        "facebook.com"
+
+    ]);
+
+    if (restricted.has(host)) {
+
+        return {
+
+            mode: "unsupported",
+
+            message:
+
+                "This website does not support full-site embedding. " +
+
+                "Try a supported individual content or video URL."
+
+        };
+
     }
 
     return {
-        url: u.href,
+
+        mode: "iframe",
+
+        url: url.href,
+
         official: false
+
     };
+
 }
 
-// SESSION VALIDATION
+// =====================================================
+// 12. WIKIPEDIA API ENGINE
+// =====================================================
+
+function wikiAPI(parameters) {
+
+    const url = new URL(CONFIG.wikipediaAPI);
+
+    url.search = new URLSearchParams({
+
+        format: "json",
+
+        origin: "*",
+
+        ...parameters
+
+    });
+
+    return requestJSON(url.href);
+
+}
+
+async function wikiSearch(query) {
+
+    const data = await wikiAPI({
+
+        action: "query",
+
+        list: "search",
+
+        srsearch: query,
+
+        srlimit: "15"
+
+    });
+
+    return (data.query?.search || []).map(result => {
+
+        const parsed = new DOMParser().parseFromString(
+
+            String(result.snippet || ""),
+
+            "text/html"
+
+        );
+
+        return {
+
+            title: result.title,
+
+            snippet: parsed.body.textContent,
+
+            url:
+
+                "https://en.wikipedia.org/wiki/" +
+
+                encodeURIComponent(result.title)
+
+        };
+
+    });
+
+}
+
+async function wikiArticle(title) {
+
+    const data = await wikiAPI({
+
+        action: "query",
+
+        prop: "extracts",
+
+        explaintext: "1",
+
+        exintro: "1",
+
+        redirects: "1",
+
+        titles: title
+
+    });
+
+    const page = Object.values(
+
+        data.query?.pages || {}
+
+    )[0];
+
+    return {
+
+        title: page?.title || title,
+
+        text:
+
+            page?.extract ||
+
+            "Article summary unavailable."
+
+    };
+
+}
+
+// =====================================================
+// 13. SEARCH ENGINE
+// =====================================================
+
+function showSearch(root, query = "") {
+
+    const form = element("form", undefined, "searchbox");
+
+    const input = document.createElement("input");
+
+    input.placeholder = "Search Wikipedia";
+
+    input.value = query;
+
+    input.required = true;
+
+    const submit = element("button", "SEARCH");
+
+    submit.type = "submit";
+
+    const description = element(
+
+        "p",
+
+        "Internal search powered by Wikipedia."
+
+    );
+
+    const results = element("div");
+
+    results.setAttribute("aria-live", "polite");
+
+    let requestId = 0;
+
+    async function run() {
+
+        const id = ++requestId;
+
+        const q = input.value.trim();
+
+        if (!q) return;
+
+        results.textContent = "Searching...";
+
+        try {
+
+            const hits = await wikiSearch(q);
+
+            if (id !== requestId) return;
+
+            results.replaceChildren();
+
+            if (!hits.length) {
+
+                results.textContent = "No results found.";
+
+            }
+
+            for (const hit of hits) {
+
+                const item = element(
+
+                    "article",
+
+                    undefined,
+
+                    "result"
+
+                );
+
+                item.append(
+
+                    makeButton(hit.title, () => {
+
+                        navigate({
+
+                            kind: "web",
+
+                            url: hit.url
+
+                        });
+
+                    }),
+
+                    element("p", hit.snippet)
+
+                );
+
+                results.append(item);
+
+            }
+
+        } catch {
+
+            if (id !== requestId) return;
+
+            results.textContent =
+
+                "Search unavailable. Try a previously cached search.";
+
+        }
+
+    }
+
+    form.onsubmit = event => {
+
+        event.preventDefault();
+
+        run();
+
+    };
+
+    form.append(input, submit);
+
+    root.replaceChildren(
+
+        description,
+
+        form,
+
+        results
+
+    );
+
+    if (query) run();
+
+}
+
+// =====================================================
+// 14. INTERNAL ARTICLE READER
+// =====================================================
+
+async function showReader(root, title) {
+
+    root.textContent = "Loading article summary...";
+
+    try {
+
+        const article = await wikiArticle(title);
+
+        const heading = element("h1", article.title);
+
+        const source = element(
+
+            "p",
+
+            "Wikipedia article summary • CC BY-SA"
+
+        );
+
+        const attribution = element(
+
+            "small",
+
+            "Source: https://en.wikipedia.org/wiki/" +
+
+            encodeURIComponent(article.title)
+
+        );
+
+        const content = element("div", article.text);
+
+        content.style.cssText = `
+
+            white-space: pre-wrap;
+
+            line-height: 1.8;
+
+            padding: 20px 0;
+
+            max-width: 1000px;
+
+        `;
+
+        root.replaceChildren(
+
+            heading,
+
+            source,
+
+            attribution,
+
+            content
+
+        );
+
+    } catch {
+
+        root.textContent =
+
+            "Article unavailable or not cached.";
+
+    }
+
+}
+
+// =====================================================
+// 15. WEBSOCKET ENGINE
+// =====================================================
+
+class SocketEngine {
+
+    socket = null;
+
+    retry = null;
+
+    attempts = 0;
+
+    stopped = true;
+
+    connect() {
+
+        if (!CONFIG.websocketURL) return;
+
+        if (!navigator.onLine) return;
+
+        if (
+
+            this.socket &&
+
+            this.socket.readyState < 2
+
+        ) return;
+
+        clearTimeout(this.retry);
+
+        const url = new URL(CONFIG.websocketURL);
+
+        if (url.protocol !== "wss:") {
+
+            throw new Error("Secure WSS connection required.");
+
+        }
+
+        this.stopped = false;
+
+        const socket = new WebSocket(url);
+
+        this.socket = socket;
+
+        socket.onopen = () => {
+
+            if (this.socket !== socket) return;
+
+            this.attempts = 0;
+
+            reactor.emit("socket", {
+
+                connected: true
+
+            });
+
+        };
+
+        socket.onmessage = event => {
+
+            if (this.socket !== socket) return;
+
+            if (
+
+                typeof event.data !== "string" ||
+
+                event.data.length > 4096
+
+            ) return;
+
+            let data;
+
+            try {
+
+                data = JSON.parse(event.data);
+
+            } catch {
+
+                return;
+
+            }
+
+            // Cache public server status messages only.
+
+            if (
+
+                data?.type !== "status" ||
+
+                data.public !== true ||
+
+                typeof data.message !== "string"
+
+            ) return;
+
+            const saved = storage.get("socket-cache", []);
+
+            const history = Array.isArray(saved)
+
+                ? saved
+
+                : [];
+
+            history.push({
+
+                message: data.message.slice(0, 500),
+
+                time: Date.now()
+
+            });
+
+            storage.set(
+
+                "socket-cache",
+
+                history.slice(-CONFIG.maxSocketMessages)
+
+            );
+
+            reactor.emit("socket-message", data);
+
+        };
+
+        socket.onerror = () => {
+
+            reactor.emit("socket-error");
+
+        };
+
+        socket.onclose = () => {
+
+            if (this.socket !== socket) return;
+
+            this.socket = null;
+
+            reactor.emit("socket", {
+
+                connected: false
+
+            });
+
+            if (
+
+                this.stopped ||
+
+                !navigator.onLine
+
+            ) return;
+
+            const delay = Math.min(
+
+                1000 * 2 ** Math.min(this.attempts++, 10),
+
+                CONFIG.maxReconnectDelay
+
+            );
+
+            clearTimeout(this.retry);
+
+            this.retry = setTimeout(
+
+                () => this.connect(),
+
+                delay
+
+            );
+
+        };
+
+    }
+
+    disconnect() {
+
+        this.stopped = true;
+
+        clearTimeout(this.retry);
+
+        this.socket?.close();
+
+    }
+
+    history() {
+
+        return storage.get("socket-cache", []);
+
+    }
+
+}
+
+const socket = new SocketEngine();
+
+// =====================================================
+// 16. SESSION VALIDATION
+// =====================================================
 
 function validateEntry(entry) {
 
     try {
 
         if (entry?.kind === "home") {
+
             return { kind: "home" };
+
         }
 
         if (
+
             entry?.kind === "search" &&
+
             typeof entry.query === "string" &&
+
             entry.query.length <= 4096
+
         ) {
+
             return {
+
                 kind: "search",
+
                 query: entry.query
+
             };
+
         }
 
         if (
+
             entry?.kind === "web" &&
+
             typeof entry.url === "string"
+
         ) {
 
-            const e = normalize(entry.url);
+            const normalized = normalize(entry.url);
 
-            if (e.kind === "web") {
-                return e;
+            if (normalized.kind === "web") {
+
+                return normalized;
+
             }
+
         }
 
     } catch {}
 
     return null;
+
 }
 
-// TAB MANAGEMENT
+// =====================================================
+// 17. BROWSER TAB ENGINE
+// =====================================================
 
 let nextId = 1;
 
-const initial = read("tr0.sessions.v6", null);
-
-let tabs = Array.isArray(initial?.tabs)
-    ? initial.tabs.slice(0, MAX_TABS).map(t => {
-
-        const history = Array.isArray(t?.history)
-            ? t.history
-                .map(validateEntry)
-                .filter(Boolean)
-                .slice(-MAX_HISTORY)
-            : [];
-
-        return {
-            id: nextId++,
-            history: history.length
-                ? history
-                : [{ kind: "home" }],
-
-            index: Math.max(
-                0,
-                Math.min(
-                    Number.isInteger(t?.index)
-                        ? t.index
-                        : history.length - 1,
-                    history.length - 1
-                )
-            ),
-
-            frame: null,
-            frameAddress: null,
-            status: ""
-        };
-
-    })
-    : [];
-
-function newTab() {
+function createTab() {
 
     return {
+
         id: nextId++,
+
         history: [{ kind: "home" }],
+
         index: 0,
+
         frame: null,
+
         frameAddress: null,
+
         status: ""
+
     };
+
 }
 
+const initial = storage.get("sessions", null);
+
+let tabs = Array.isArray(initial?.tabs)
+
+    ? initial.tabs.slice(0, CONFIG.maxTabs).map(saved => {
+
+        const tab = createTab();
+
+        const history = Array.isArray(saved?.history)
+
+            ? saved.history
+
+                .map(validateEntry)
+
+                .filter(Boolean)
+
+                .slice(-CONFIG.maxHistory)
+
+            : [];
+
+        if (history.length) {
+
+            tab.history = history;
+
+        }
+
+        tab.index = Math.max(
+
+            0,
+
+            Math.min(
+
+                Number.isInteger(saved?.index)
+
+                    ? saved.index
+
+                    : tab.history.length - 1,
+
+                tab.history.length - 1
+
+            )
+
+        );
+
+        return tab;
+
+    })
+
+    : [];
+
 if (!tabs.length) {
-    tabs.push(newTab());
+
+    tabs.push(createTab());
+
 }
 
 let active = tabs[
+
     Math.max(
+
         0,
+
         Math.min(
+
             Number.isInteger(initial?.active)
+
                 ? initial.active
+
                 : 0,
+
             tabs.length - 1
+
         )
+
     )
+
 ].id;
 
-// BOOKMARK STORAGE
-
-let bookmarks = read("tr0.bookmarks.v6", []);
-
-bookmarks = Array.isArray(bookmarks)
-    ? bookmarks
-        .map(url => validateEntry({ kind: "web", url }))
-        .filter(Boolean)
-        .map(e => e.url)
-        .slice(0, 100)
-    : [];
-
 function current() {
-    return tabs.find(t => t.id === active);
+
+    return tabs.find(tab => tab.id === active);
+
 }
 
-function entry(t = current()) {
-    return t.history[t.index];
+function entry(tab = current()) {
+
+    return tab.history[tab.index];
+
 }
 
 function persist() {
 
-    save("tr0.sessions.v6", {
-        active: tabs.findIndex(t => t.id === active),
+    storage.set("sessions", {
+
+        active: tabs.findIndex(tab => tab.id === active),
+
         tabs: tabs.map(({ history, index }) => ({
+
             history,
+
             index
+
         }))
+
     });
+
 }
 
-// NOTIFICATION SYSTEM
+function title(page) {
 
-let toastTimer;
+    if (page.kind === "home") return "Home";
 
-function toast(message) {
+    if (page.kind === "search") return page.query;
 
-    $("toast").textContent = message;
-    $("toast").hidden = false;
+    return new URL(page.url).hostname;
 
-    clearTimeout(toastTimer);
-
-    toastTimer = setTimeout(() => {
-        $("toast").hidden = true;
-    }, 3500);
 }
 
-function title(e) {
+function destroyFrame(tab) {
 
-    if (e.kind === "home") return "Home";
-    if (e.kind === "search") return e.query;
+    tab.frame?.remove();
 
-    return new URL(e.url).hostname;
-}
+    tab.frame = null;
 
-// NAVIGATION ENGINE
+    tab.frameAddress = null;
 
-function navigate(e) {
+    tab.status = "";
 
-    const t = current();
-
-    if (JSON.stringify(entry(t)) !== JSON.stringify(e)) {
-
-        t.history = t.history.slice(0, t.index + 1);
-        t.history.push(e);
-
-        if (t.history.length > MAX_HISTORY) {
-            t.history.shift();
-        }
-
-        t.index = t.history.length - 1;
-    }
-
-    render();
-}
-
-function submit(raw) {
-
-    try {
-        navigate(normalize(raw));
-    } catch (e) {
-        toast(e.message || "Invalid address.");
-    }
 }
 
 function addTab() {
 
-    if (tabs.length >= MAX_TABS) {
-        return toast("Maximum of 12 tabs reached.");
+    if (tabs.length >= CONFIG.maxTabs) {
+
+        return toast("Maximum number of tabs reached.");
+
     }
 
-    const t = newTab();
+    const tab = createTab();
 
-    tabs.push(t);
+    tabs.push(tab);
 
-    active = t.id;
+    active = tab.id;
 
     render();
 
     $("address").focus();
-}
 
-function destroyFrame(t) {
-
-    if (t.frame) {
-        t.frame.remove();
-    }
-
-    t.frame = null;
-    t.frameAddress = null;
-    t.status = "";
 }
 
 function closeTab(id) {
 
-    const i = tabs.findIndex(t => t.id === id);
+    const index = tabs.findIndex(tab => tab.id === id);
 
-    if (i < 0) return;
+    if (index < 0) return;
 
-    destroyFrame(tabs[i]);
+    destroyFrame(tabs[index]);
 
-    tabs.splice(i, 1);
+    tabs.splice(index, 1);
 
     if (!tabs.length) {
-        tabs.push(newTab());
+
+        tabs.push(createTab());
+
     }
 
     if (active === id) {
-        active = tabs[Math.min(i, tabs.length - 1)].id;
+
+        active = tabs[Math.min(index, tabs.length - 1)].id;
+
     }
 
     render();
-}
 
-function button(text, fn, label) {
-
-    const b = document.createElement("button");
-
-    b.type = "button";
-    b.textContent = text;
-
-    b.addEventListener("click", fn);
-
-    if (label) {
-        b.setAttribute("aria-label", label);
-    }
-
-    return b;
 }
 
 function renderTabs() {
@@ -392,169 +1755,439 @@ function renderTabs() {
 
     root.replaceChildren();
 
-    for (const t of tabs) {
+    for (const tab of tabs) {
 
-        const wrap = document.createElement("div");
+        const wrapper = element(
 
-        wrap.className =
-            "tab" + (t.id === active ? " active" : "");
+            "div",
 
-        const select = button(
-            title(entry(t)),
+            undefined,
+
+            "tab" + (tab.id === active ? " active" : "")
+
+        );
+
+        const select = makeButton(
+
+            title(entry(tab)),
+
             () => {
-                active = t.id;
+
+                active = tab.id;
+
                 render();
-            },
-            "Switch to " + title(entry(t))
+
+            }
+
         );
 
         select.className = "select";
 
         select.setAttribute(
+
             "aria-pressed",
-            String(t.id === active)
+
+            String(tab.id === active)
+
         );
 
-        const close = button(
+        const close = makeButton(
+
             "×",
-            () => closeTab(t.id),
-            "Close " + title(entry(t))
+
+            () => closeTab(tab.id),
+
+            "Close tab"
+
         );
 
         close.className = "close";
 
-        wrap.append(select, close);
-        root.append(wrap);
+        wrapper.append(select, close);
+
+        root.append(wrapper);
+
     }
 
-    const add = button("+", addTab, "New tab");
+    const add = makeButton("+", addTab, "New tab");
 
     add.className = "add";
 
     root.append(add);
+
 }
 
-// WEBSITE VIEWER ENGINE
+// =====================================================
+// 18. NOTIFICATION ENGINE
+// =====================================================
 
-function showFrame(t, e) {
+let toastTimer;
 
-    const target = embedURL(e.url);
+function toast(message) {
 
-    if (t.frameAddress !== target.url || !t.frame) {
+    $("toast").textContent = message;
 
-        destroyFrame(t);
+    $("toast").hidden = false;
 
-        const f = document.createElement("iframe");
+    clearTimeout(toastTimer);
 
-        f.title = "Website: " + new URL(e.url).hostname;
+    toastTimer = setTimeout(() => {
 
-        f.referrerPolicy = "strict-origin-when-cross-origin";
+        $("toast").hidden = true;
 
-        // Protect the portal from unwanted top-level navigation.
+    }, 3500);
 
-        const own = new URL(target.url).origin === location.origin;
+}
 
-        f.setAttribute(
-            "sandbox",
-            "allow-scripts " +
-            "allow-forms " +
-            "allow-popups " +
-            "allow-popups-to-escape-sandbox " +
-            "allow-presentation" +
-            (own ? "" : " allow-same-origin")
-        );
+// =====================================================
+// 19. NAVIGATION ENGINE
+// =====================================================
 
-        f.setAttribute(
-            "allow",
-            "fullscreen; picture-in-picture; encrypted-media"
-        );
+function navigate(page) {
 
-        f.allowFullscreen = true;
+    const validated = validateEntry(page);
 
-        t.frame = f;
-        t.frameAddress = target.url;
-        t.status = "Requesting page…";
+    if (!validated) {
 
-        f.addEventListener("load", () => {
+        return toast("Invalid navigation request.");
 
-            if (t.frame !== f) return;
-
-            t.status = "Frame responded · display not verified";
-
-            if (
-                current() === t &&
-                entry(t).kind === "web"
-            ) {
-                $("viewStatus").textContent = t.status;
-            }
-        });
-
-        f.src = target.url;
-
-        $("frames").append(f);
     }
+
+    const tab = current();
+
+    if (
+
+        JSON.stringify(entry(tab)) !==
+
+        JSON.stringify(validated)
+
+    ) {
+
+        tab.history = tab.history.slice(
+
+            0,
+
+            tab.index + 1
+
+        );
+
+        tab.history.push(validated);
+
+        if (
+
+            tab.history.length > CONFIG.maxHistory
+
+        ) {
+
+            tab.history.shift();
+
+        }
+
+        tab.index = tab.history.length - 1;
+
+    }
+
+    render();
+
+}
+
+function submit(raw) {
+
+    try {
+
+        navigate(normalize(raw));
+
+    } catch (error) {
+
+        toast(error.message || "Invalid address.");
+
+    }
+
+}
+
+// =====================================================
+// 20. EMBEDDED VIEWPORT
+// =====================================================
+
+let gatewayPanel = null;
+
+function clearPanel() {
+
+    gatewayPanel?.remove();
+
+    gatewayPanel = null;
+
+}
+
+function createPanel() {
+
+    clearPanel();
+
+    gatewayPanel = element("div");
+
+    gatewayPanel.style.cssText = `
+
+        position: absolute;
+
+        inset: 0;
+
+        overflow: auto;
+
+        background: #080e16;
+
+        color: #e9f6ff;
+
+        padding: clamp(15px, 4vw, 45px);
+
+        z-index: 5;
+
+    `;
+
+    $("frames").append(gatewayPanel);
+
+    return gatewayPanel;
+
+}
+
+function hideFrames() {
 
     for (const tab of tabs) {
 
         if (tab.frame) {
-            tab.frame.hidden = tab.id !== active;
+
+            tab.frame.hidden = true;
+
         }
+
+    }
+
+}
+
+function showFrame(tab, page) {
+
+    clearPanel();
+
+    hideFrames();
+
+    let route;
+
+    try {
+
+        route = resolveEmbed(page.url);
+
+    } catch {
+
+        route = {
+
+            mode: "unsupported",
+
+            message: "Invalid website address."
+
+        };
+
     }
 
     $("viewHost").textContent =
-        new URL(e.url).hostname +
-        (target.official
-            ? " / official player"
-            : " / direct frame");
 
-    $("viewStatus").textContent = t.status;
-}
+        new URL(page.url).hostname;
 
-// EXTERNAL WEBSITE FALLBACK
+    // INTERNAL SEARCH GATEWAY
 
-function openOriginal() {
+    if (route.mode === "search") {
 
-    const e = entry();
+        destroyFrame(tab);
 
-    if (e.kind === "web") {
+        $("viewStatus").textContent = "Internal search";
 
-        window.open(
-            e.url,
-            "_blank",
-            "noopener,noreferrer"
-        );
+        showSearch(createPanel(), route.query);
 
-    } else if (e.kind === "search") {
+        return;
 
-        window.open(
-            "https://www.google.com/search?q=" +
-                encodeURIComponent(e.query),
-            "_blank",
-            "noopener,noreferrer"
-        );
     }
+
+    // INTERNAL ARTICLE GATEWAY
+
+    if (route.mode === "reader") {
+
+        destroyFrame(tab);
+
+        $("viewStatus").textContent = "Article reader";
+
+        showReader(createPanel(), route.title);
+
+        return;
+
+    }
+
+    // UNSUPPORTED WEBSITE
+
+    if (route.mode === "unsupported") {
+
+        destroyFrame(tab);
+
+        $("viewStatus").textContent = "Embed unavailable";
+
+        const root = createPanel();
+
+        root.append(
+
+            element("h1", "Website embedding unavailable"),
+
+            element("p", route.message),
+
+            makeButton("Return home", () => {
+
+                navigate({ kind: "home" });
+
+            })
+
+        );
+
+        return;
+
+    }
+
+    // STANDARD WEBSITE OR OFFICIAL MEDIA PLAYER
+
+    if (
+
+        tab.frameAddress !== route.url ||
+
+        !tab.frame
+
+    ) {
+
+        destroyFrame(tab);
+
+        const frame = document.createElement("iframe");
+
+        frame.title =
+
+            "Embedded website: " +
+
+            new URL(page.url).hostname;
+
+        frame.referrerPolicy =
+
+            "strict-origin-when-cross-origin";
+
+        // Keep third-party content isolated from the portal.
+
+        const officialExternal =
+
+            route.official &&
+
+            new URL(route.url).origin !== location.origin;
+
+        frame.setAttribute(
+
+            "sandbox",
+
+            "allow-scripts allow-forms allow-presentation" +
+
+            (officialExternal ? " allow-same-origin" : "")
+
+        );
+
+        frame.setAttribute(
+
+            "allow",
+
+            "fullscreen; picture-in-picture; encrypted-media"
+
+        );
+
+        frame.allowFullscreen = true;
+
+        tab.frame = frame;
+
+        tab.frameAddress = route.url;
+
+        tab.status = "Requesting website...";
+
+        frame.addEventListener("load", () => {
+
+            if (tab.frame !== frame) return;
+
+            // A load event does not prove the page rendered.
+
+            tab.status =
+
+                "Frame responded • Display unverified";
+
+            if (
+
+                current() === tab &&
+
+                entry(tab).kind === "web"
+
+            ) {
+
+                $("viewStatus").textContent = tab.status;
+
+            }
+
+        });
+
+        frame.src = route.url;
+
+        $("frames").append(frame);
+
+    }
+
+    tab.frame.hidden = false;
+
+    $("viewHost").textContent =
+
+        new URL(page.url).hostname +
+
+        (route.official
+
+            ? " / Official embed"
+
+            : " / Direct iframe");
+
+    $("viewStatus").textContent = tab.status;
+
 }
 
-// QUICK ACCESS
+// =====================================================
+// 21. BOOKMARK ENGINE
+// =====================================================
 
-const quick = [
-    ["Example", "https://example.com/"],
-    ["Wikipedia", "https://en.wikipedia.org/"],
-    ["MDN", "https://developer.mozilla.org/"],
-    ["YouTube", "https://www.youtube.com/"]
-];
+let bookmarks = storage.get("bookmarks", []);
 
-for (const [name, url] of quick) {
+bookmarks = Array.isArray(bookmarks)
 
-    $("quick").append(
-        button(name, () => navigate({
-            kind: "web",
-            url
-        }))
-    );
+    ? bookmarks
+
+        .map(url => validateEntry({ kind: "web", url }))
+
+        .filter(Boolean)
+
+        .map(page => page.url)
+
+        .slice(0, CONFIG.maxBookmarks)
+
+    : [];
+
+function updateStar() {
+
+    const page = entry();
+
+    $("bookmark").disabled = page.kind !== "web";
+
+    $("bookmark").textContent =
+
+        page.kind === "web" &&
+
+        bookmarks.includes(page.url)
+
+            ? "★"
+
+            : "☆";
+
 }
-
-// BOOKMARK INTERFACE
 
 function renderBookmarks() {
 
@@ -564,380 +2197,399 @@ function renderBookmarks() {
 
     if (!bookmarks.length) {
 
-        const p = document.createElement("p");
+        root.append(
 
-        p.className = "empty";
-        p.textContent =
-            "Save a website using the star in the toolbar.";
+            element(
 
-        root.append(p);
+                "p",
+
+                "Save a website using the star in the toolbar.",
+
+                "empty"
+
+            )
+
+        );
+
     }
 
     for (const url of bookmarks) {
 
-        const item = document.createElement("div");
+        const item = element(
 
-        item.className = "saveditem";
+            "div",
 
-        const open = button(
+            undefined,
+
+            "saveditem"
+
+        );
+
+        const open = makeButton(
+
             new URL(url).hostname,
+
             () => navigate({ kind: "web", url })
+
         );
 
         open.title = url;
 
         item.append(
+
             open,
-            button("×", () => {
 
-                bookmarks = bookmarks.filter(u => u !== url);
+            makeButton("×", () => {
 
-                save("tr0.bookmarks.v6", bookmarks);
+                bookmarks = bookmarks.filter(
+
+                    value => value !== url
+
+                );
+
+                storage.set("bookmarks", bookmarks);
 
                 renderBookmarks();
+
                 updateStar();
 
-            }, "Remove bookmark")
+            })
+
         );
 
         root.append(item);
-    }
-}
 
-function updateStar() {
-
-    const e = entry();
-
-    $("bookmark").disabled = e.kind !== "web";
-
-    $("bookmark").textContent =
-        e.kind === "web" && bookmarks.includes(e.url)
-            ? "★"
-            : "☆";
-}
-
-// SEARCH ENGINE
-
-let searchController = null;
-let searchKey = "";
-
-async function renderSearch(e) {
-
-    const key = e.query;
-
-    if (searchKey === key) return;
-
-    searchKey = key;
-
-    searchController?.abort();
-
-    const controller = new AbortController();
-
-    searchController = controller;
-
-    $("searchTitle").textContent = key;
-
-    const root = $("providers");
-
-    root.replaceChildren();
-
-    const providers = [
-        ["Google", "https://www.google.com/search?q="],
-        ["Bing", "https://www.bing.com/search?q="],
-        ["DuckDuckGo", "https://duckduckgo.com/?q="]
-    ];
-
-    for (const [name, base] of providers) {
-
-        root.append(
-            button(name + " ↗", () => {
-
-                window.open(
-                    base + encodeURIComponent(key),
-                    "_blank",
-                    "noopener,noreferrer"
-                );
-            })
-        );
     }
 
-    const results = $("results");
-
-    results.textContent = "Loading Wikipedia results…";
-
-    const timeout = setTimeout(() => {
-        controller.abort();
-    }, 9000);
-
-    try {
-
-        const api = new URL(
-            "https://en.wikipedia.org/w/api.php"
-        );
-
-        api.search = new URLSearchParams({
-            action: "query",
-            list: "search",
-            srsearch: key,
-            srlimit: "10",
-            format: "json",
-            origin: "*"
-        });
-
-        const response = await fetch(api, {
-            signal: controller.signal,
-            credentials: "omit"
-        });
-
-        if (!response.ok) {
-            throw Error("Search unavailable");
-        }
-
-        const data = await response.json();
-
-        if (searchController !== controller) return;
-
-        results.replaceChildren();
-
-        const hits = data.query?.search ?? [];
-
-        if (!hits.length) {
-
-            results.textContent =
-                "No Wikipedia matches. Try a search provider above.";
-        }
-
-        for (const hit of hits) {
-
-            const card = document.createElement("article");
-
-            card.className = "result";
-
-            const url =
-                "https://en.wikipedia.org/?curid=" +
-                encodeURIComponent(String(hit.pageid));
-
-            card.append(
-                button(hit.title, () => navigate({
-                    kind: "web",
-                    url
-                }))
-            );
-
-            const p = document.createElement("p");
-
-            const doc = new DOMParser().parseFromString(
-                String(hit.snippet ?? ""),
-                "text/html"
-            );
-
-            p.textContent = doc.body.textContent;
-
-            card.append(p);
-            results.append(card);
-        }
-
-    } catch {
-
-        if (searchController === controller) {
-
-            results.textContent =
-                "Wikipedia search unavailable. " +
-                "You can still use a provider above.";
-        }
-
-    } finally {
-
-        clearTimeout(timeout);
-    }
 }
 
-// MASTER RENDERING SYSTEM
+// =====================================================
+// 22. QUICK ACCESS ENGINE
+// =====================================================
+
+const quickSites = [
+
+    ["Example", "https://example.com/"],
+
+    ["Wikipedia", "https://en.wikipedia.org/wiki/Main_Page"],
+
+    ["Google Search", "https://google.com/"],
+
+    ["MDN", "https://developer.mozilla.org/"]
+
+];
+
+$("quick").replaceChildren();
+
+for (const [name, url] of quickSites) {
+
+    $("quick").append(
+
+        makeButton(name, () => {
+
+            navigate({
+
+                kind: "web",
+
+                url
+
+            });
+
+        })
+
+    );
+
+}
+
+// =====================================================
+// 23. MASTER RENDER ENGINE
+// =====================================================
+
+let searchKey = null;
 
 function render() {
 
-    const t = current();
-    const e = entry(t);
+    const tab = current();
+
+    const page = entry(tab);
 
     renderTabs();
 
     $("address").value =
-        e.kind === "web"
-            ? e.url
-            : e.kind === "search"
-                ? e.query
+
+        page.kind === "web"
+
+            ? page.url
+
+            : page.kind === "search"
+
+                ? page.query
+
                 : "";
 
-    $("back").disabled = t.index === 0;
+    $("back").disabled = tab.index === 0;
 
     $("forward").disabled =
-        t.index === t.history.length - 1;
 
-    $("reload").disabled = e.kind === "home";
-    $("external").disabled = e.kind === "home";
+        tab.index === tab.history.length - 1;
 
-    $("homePage").hidden = e.kind !== "home";
-    $("searchPage").hidden = e.kind !== "search";
-    $("viewer").hidden = e.kind !== "web";
+    $("reload").disabled = page.kind === "home";
 
-    if (e.kind === "web") {
+    $("homePage").hidden = page.kind !== "home";
 
-        showFrame(t, e);
+    $("searchPage").hidden = page.kind !== "search";
 
-    } else if (t.frame) {
+    $("viewer").hidden = page.kind !== "web";
 
-        t.frame.hidden = true;
-    }
+    hideFrames();
 
-    if (e.kind === "search") {
+    clearPanel();
 
-        renderSearch(e);
+    if (page.kind === "web") {
+
+        searchKey = null;
+
+        showFrame(tab, page);
+
+    } else if (page.kind === "search") {
+
+        $("searchTitle").textContent = page.query;
+
+        $("providers").replaceChildren();
+
+        if (searchKey !== page.query) {
+
+            searchKey = page.query;
+
+            showSearch($("results"), page.query);
+
+        }
 
     } else {
 
-        searchController?.abort();
+        searchKey = null;
 
-        searchController = null;
-        searchKey = "";
     }
 
     updateStar();
+
     renderBookmarks();
+
     persist();
+
 }
 
-// RELOAD SYSTEM
+// =====================================================
+// 24. RELOAD ENGINE
+// =====================================================
 
 function reload() {
 
-    const t = current();
-    const e = entry(t);
+    const tab = current();
 
-    if (e.kind === "web") {
+    const page = entry(tab);
 
-        destroyFrame(t);
-        render();
+    if (page.kind === "web") {
 
-    } else if (e.kind === "search") {
+        destroyFrame(tab);
 
-        searchKey = "";
-        renderSearch(e);
     }
+
+    searchKey = null;
+
+    render();
+
 }
 
-// INPUT EVENTS
+// =====================================================
+// 25. INPUT AND NAVIGATION EVENTS
+// =====================================================
 
-$("addressForm").addEventListener("submit", ev => {
+$("addressForm").onsubmit = event => {
 
-    ev.preventDefault();
+    event.preventDefault();
 
     submit($("address").value);
-});
 
-$("homeForm").addEventListener("submit", ev => {
+};
 
-    ev.preventDefault();
+$("homeForm").onsubmit = event => {
+
+    event.preventDefault();
 
     submit($("homeInput").value);
 
     $("homeInput").value = "";
-});
 
-// NAVIGATION EVENTS
+};
 
 $("back").onclick = () => {
 
-    const t = current();
+    const tab = current();
 
-    if (t.index > 0) {
+    if (tab.index > 0) {
 
-        t.index--;
+        tab.index--;
+
         render();
+
     }
+
 };
 
 $("forward").onclick = () => {
 
-    const t = current();
+    const tab = current();
 
-    if (t.index < t.history.length - 1) {
+    if (tab.index < tab.history.length - 1) {
 
-        t.index++;
+        tab.index++;
+
         render();
+
     }
+
 };
 
 $("reload").onclick = reload;
+
 $("retry").onclick = reload;
 
 $("home").onclick =
-$("brand").onclick = () => navigate({ kind: "home" });
 
-$("external").onclick =
-$("fallback").onclick = openOriginal;
+$("brand").onclick = () => {
 
-// BOOKMARK EVENTS
+    navigate({ kind: "home" });
+
+};
+
+// =====================================================
+// 26. EMBEDDED-ONLY MODE
+// =====================================================
+
+if (CONFIG.embeddedOnly) {
+
+    if ($("external")) {
+
+        $("external").hidden = true;
+
+    }
+
+    const footnote = document.querySelector(".footnote");
+
+    if (footnote) {
+
+        footnote.hidden = true;
+
+    }
+
+}
+
+if ($("helpPanel")) {
+
+    $("helpPanel").textContent =
+
+        "TR0 Network supports official embeds and compatible websites. " +
+
+        "Some websites prohibit iframe access. " +
+
+        "Offline storage cannot remove those restrictions.";
+
+}
+
+const homeFooter = document.querySelector(".home footer span");
+
+if (homeFooter) {
+
+    homeFooter.textContent =
+
+        "PHASE VIII / EMBEDDED GATEWAY";
+
+}
+
+// =====================================================
+// 27. BOOKMARK EVENTS
+// =====================================================
 
 $("bookmark").onclick = () => {
 
-    const e = entry();
+    const page = entry();
 
-    if (e.kind !== "web") return;
+    if (page.kind !== "web") return;
 
-    if (bookmarks.includes(e.url)) {
+    if (bookmarks.includes(page.url)) {
 
-        bookmarks = bookmarks.filter(u => u !== e.url);
+        bookmarks = bookmarks.filter(
+
+            url => url !== page.url
+
+        );
 
         toast("Bookmark removed");
 
     } else {
 
-        if (bookmarks.length >= 100) {
+        if (bookmarks.length >= CONFIG.maxBookmarks) {
+
             return toast("Bookmark limit reached");
+
         }
 
-        bookmarks.push(e.url);
+        bookmarks.push(page.url);
 
         toast("Bookmark saved");
+
     }
 
-    save("tr0.bookmarks.v6", bookmarks);
+    storage.set("bookmarks", bookmarks);
 
     renderBookmarks();
+
     updateStar();
+
 };
 
 $("clearBookmarks").onclick = () => {
 
     if (
+
         bookmarks.length &&
+
         confirm("Clear all bookmarks?")
+
     ) {
 
         bookmarks = [];
 
-        save("tr0.bookmarks.v6", bookmarks);
+        storage.set("bookmarks", bookmarks);
 
         renderBookmarks();
+
         updateStar();
+
     }
+
 };
 
-// EMBEDDING HELP
+// =====================================================
+// 28. VIEWPORT CONTROLS
+// =====================================================
 
 $("help").onclick = () => {
 
-    const p = $("helpPanel");
+    const panel = $("helpPanel");
 
-    p.hidden = !p.hidden;
+    panel.hidden = !panel.hidden;
 
     $("help").setAttribute(
-        "aria-expanded",
-        String(!p.hidden)
-    );
-};
 
-// FULLSCREEN ENGINE
+        "aria-expanded",
+
+        String(!panel.hidden)
+
+    );
+
+};
 
 $("fullscreen").onclick = async () => {
 
@@ -950,167 +2602,515 @@ $("fullscreen").onclick = async () => {
         } else {
 
             await document.documentElement.requestFullscreen();
+
         }
 
     } catch {
 
-        toast("Fullscreen is unavailable in this browser.");
+        toast("Fullscreen unavailable.");
+
     }
+
 };
 
-// KEYBOARD SHORTCUTS
+// =====================================================
+// 29. KEYBOARD ENGINE
+// =====================================================
 
-window.addEventListener("keydown", e => {
+window.addEventListener("keydown", event => {
 
     if (
-        (e.ctrlKey || e.metaKey) &&
-        e.key.toLowerCase() === "l"
+
+        (event.ctrlKey || event.metaKey) &&
+
+        event.key.toLowerCase() === "l"
+
     ) {
 
-        e.preventDefault();
+        event.preventDefault();
 
         $("address").focus();
+
         $("address").select();
+
     }
 
-    if (e.altKey && e.key === "ArrowLeft") {
+    if (
 
-        e.preventDefault();
+        event.altKey &&
+
+        event.key === "ArrowLeft"
+
+    ) {
+
+        event.preventDefault();
 
         $("back").click();
+
     }
 
-    if (e.altKey && e.key === "ArrowRight") {
+    if (
 
-        e.preventDefault();
+        event.altKey &&
+
+        event.key === "ArrowRight"
+
+    ) {
+
+        event.preventDefault();
 
         $("forward").click();
+
     }
+
 });
 
-// REAL-TIME CLOCK
+// =====================================================
+// 30. NETWORK DIAGNOSTICS
+// =====================================================
+
+function updateNetworkStatus() {
+
+    const status = document.querySelector(
+
+        ".topright .live"
+
+    );
+
+    if (!status) return;
+
+    status.textContent = navigator.onLine
+
+        ? "NETWORK AVAILABLE"
+
+        : "OFFLINE MODE";
+
+    status.style.color = navigator.onLine
+
+        ? "#00f2ff"
+
+        : "#ffb347";
+
+}
+
+reactor.on("network", state => {
+
+    updateNetworkStatus();
+
+    if (CONFIG.websocketURL) {
+
+        if (state.online) {
+
+            socket.connect();
+
+        } else {
+
+            socket.disconnect();
+
+        }
+
+    }
+
+    toast(
+
+        state.online
+
+            ? "Network available"
+
+            : "Offline gateway active"
+
+    );
+
+});
+
+// =====================================================
+// 31. REAL-TIME CLOCK
+// =====================================================
 
 const clockFormat = new Intl.DateTimeFormat("en-US", {
+
     timeZone: "America/New_York",
+
     hour: "2-digit",
+
     minute: "2-digit",
+
     second: "2-digit",
+
     hour12: false
+
 });
 
 function clock() {
 
     $("clock").textContent =
+
         clockFormat.format(new Date()) + " ET";
+
 }
 
 clock();
 
 setInterval(clock, 1000);
 
-// OPTIMIZED PARTICLE ENGINE
+// =====================================================
+// 32. OPTIMIZED PARTICLE ENGINE
+// =====================================================
 
 const canvas = $("kineticCanvas");
-const ctx = canvas.getContext("2d");
+
+const ctx = canvas?.getContext("2d");
 
 let particles = [];
-let w = 0;
-let h = 0;
-let raf = 0;
 
-const reduced = matchMedia(
+let width = 0;
+
+let height = 0;
+
+let animationID = 0;
+
+const reducedMotion = matchMedia(
+
     "(prefers-reduced-motion: reduce)"
+
 );
 
-function resize() {
+function resizeParticles() {
 
-    const d = Math.min(devicePixelRatio || 1, 2);
+    if (!ctx) return;
 
-    w = innerWidth;
-    h = innerHeight;
+    const ratio = Math.min(
 
-    canvas.width = w * d;
-    canvas.height = h * d;
+        devicePixelRatio || 1,
 
-    ctx.setTransform(d, 0, 0, d, 0, 0);
+        2
 
-    particles = Array.from(
-        {
-            length: Math.min(
-                85,
-                Math.floor(w * h / 12500)
-            )
-        },
-        () => ({
-            x: Math.random() * w,
-            y: Math.random() * h,
-            vx: (Math.random() - 0.5) * 0.45,
-            vy: (Math.random() - 0.5) * 0.45
-        })
     );
+
+    width = Math.max(1, innerWidth);
+
+    height = Math.max(1, innerHeight);
+
+    canvas.width = width * ratio;
+
+    canvas.height = height * ratio;
+
+    ctx.setTransform(
+
+        ratio, 0,
+
+        0, ratio,
+
+        0, 0
+
+    );
+
+    particles = Array.from({
+
+        length: Math.min(
+
+            85,
+
+            Math.floor(width * height / 12500)
+
+        )
+
+    }, () => ({
+
+        x: Math.random() * width,
+
+        y: Math.random() * height,
+
+        vx: (Math.random() - 0.5) * 0.45,
+
+        vy: (Math.random() - 0.5) * 0.45
+
+    }));
+
 }
 
-function animate() {
+function animateParticles() {
 
-    raf = requestAnimationFrame(animate);
+    animationID = requestAnimationFrame(
+
+        animateParticles
+
+    );
 
     if (
+
         document.hidden ||
-        reduced.matches ||
+
+        reducedMotion.matches ||
+
         entry().kind !== "home"
+
     ) return;
 
-    ctx.clearRect(0, 0, w, h);
+    ctx.clearRect(0, 0, width, height);
 
-    for (const p of particles) {
+    ctx.fillStyle = "#00f2ff66";
 
-        p.x = (p.x + p.vx + w) % w;
-        p.y = (p.y + p.vy + h) % h;
+    for (const particle of particles) {
 
-        ctx.fillStyle = "#00f2ff66";
+        particle.x =
 
-        ctx.fillRect(p.x, p.y, 1.5, 1.5);
+            (particle.x + particle.vx + width) % width;
+
+        particle.y =
+
+            (particle.y + particle.vy + height) % height;
+
+        ctx.fillRect(
+
+            particle.x,
+
+            particle.y,
+
+            1.5,
+
+            1.5
+
+        );
+
     }
 
     for (let i = 0; i < particles.length; i++) {
 
-        for (
-            let j = i + 1;
-            j < particles.length;
-            j++
-        ) {
+        for (let j = i + 1; j < particles.length; j++) {
 
             const a = particles[i];
+
             const b = particles[j];
 
-            const d = Math.hypot(
+            const distance = Math.hypot(
+
                 a.x - b.x,
+
                 a.y - b.y
+
             );
 
-            if (d < 105) {
+            if (distance < 105) {
 
                 ctx.strokeStyle =
-                    `rgba(0,242,255,${0.13 * (1 - d / 105)})`;
+
+                    `rgba(0,242,255,${0.13 * (1 - distance / 105)})`;
 
                 ctx.beginPath();
+
                 ctx.moveTo(a.x, a.y);
+
                 ctx.lineTo(b.x, b.y);
+
                 ctx.stroke();
+
             }
+
         }
+
     }
+
 }
 
-if (ctx) {
+// =====================================================
+// 33. OFFLINE BACKEND INITIALIZATION
+// =====================================================
 
-    resize();
+async function installOfflineGateway() {
 
-    addEventListener("resize", resize);
+    if (
 
-    animate();
+        !CONFIG.offlineEnabled ||
+
+        !("serviceWorker" in navigator) ||
+
+        !window.isSecureContext
+
+    ) return;
+
+    try {
+
+        // This same script also acts as the service worker.
+
+        const registration =
+
+            await navigator.serviceWorker.register(
+
+                scriptURL
+
+            );
+
+        console.info(
+
+            "TR0 Offline Gateway registered",
+
+            registration.scope
+
+        );
+
+        reactor.emit("gateway", {
+
+            registered: true
+
+        });
+
+    } catch (error) {
+
+        console.warn(
+
+            "Offline gateway unavailable:",
+
+            error
+
+        );
+
+    }
+
 }
 
-// INITIALIZE TR0 NETWORK
+// =====================================================
+// 34. DEVELOPER CONTROL INTERFACE
+// =====================================================
 
-render();
+window.TR0 = {
+
+    version: CONFIG.version,
+
+    config: CONFIG,
+
+    reactor,
+
+    socket,
+
+    navigate(address) {
+
+        submit(address);
+
+    },
+
+    clearCache() {
+
+        cache.clear();
+
+        storage.remove("socket-cache");
+
+        toast("Data cache cleared");
+
+    },
+
+    diagnostics() {
+
+        return {
+
+            version: CONFIG.version,
+
+            online: navigator.onLine,
+
+            secureContext: window.isSecureContext,
+
+            serviceWorker:
+
+                "serviceWorker" in navigator,
+
+            offlineControlled:
+
+                Boolean(navigator.serviceWorker?.controller),
+
+            websocketConfigured:
+
+                Boolean(CONFIG.websocketURL),
+
+            websocketConnected:
+
+                socket.socket?.readyState === 1,
+
+            tabs: tabs.length,
+
+            bookmarks: bookmarks.length,
+
+            cachedRecords: cache.records().length,
+
+            cachedSocketMessages: socket.history().length,
+
+            embeddedOnly: CONFIG.embeddedOnly
+
+        };
+
+    }
+
+};
+
+// =====================================================
+// 35. MASTER STARTUP ENGINE
+// =====================================================
+
+function initialize() {
+
+    document.title = "TR0 NETWORK // PHASE VIII";
+
+    console.info(
+
+        "===================================="
+
+    );
+
+    console.info(
+
+        "TR0 NETWORK " + CONFIG.version
+
+    );
+
+    console.info(
+
+        "Unified browsing engine starting"
+
+    );
+
+    console.info(
+
+        "===================================="
+
+    );
+
+    updateNetworkStatus();
+
+    render();
+
+    if (ctx) {
+
+        resizeParticles();
+
+        window.addEventListener(
+
+            "resize",
+
+            resizeParticles
+
+        );
+
+        animateParticles();
+
+    }
+
+    if (CONFIG.websocketURL) {
+
+        socket.connect();
+
+    }
+
+    installOfflineGateway();
+
+    console.info(
+
+        "TR0 Network initialized",
+
+        window.TR0.diagnostics()
+
+    );
+
+}
+
+initialize();
+
+})();
